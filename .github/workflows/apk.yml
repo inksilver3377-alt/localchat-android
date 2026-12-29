@@ -1,4 +1,4 @@
-name: APK
+name: APK # Android 11 compatible build
 on: [push, workflow_dispatch]
 
 jobs:
