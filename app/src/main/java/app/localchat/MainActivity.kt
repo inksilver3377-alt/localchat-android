@@ -27,13 +27,16 @@ import com.arm.aichat.AiChat
 import com.arm.aichat.InferenceEngine.State
 import kotlinx.coroutines.*
 import java.io.File
+import java.io.IOException
+import java.util.UUID
 
 data class Msg(val fromUser: Boolean, val text: String, val info: String = "")
 
 class ChatVm(app: Application) : AndroidViewModel(app) {
     private val engine = AiChat.getInferenceEngine(app)
     private val dir = File(app.filesDir, "models").apply { mkdirs() }
-    private var job: Job? = null
+    private var generationJob: Job? = null
+    private var operationJob: Job? = null
 
     var models by mutableStateOf(scan()); private set
     var current by mutableStateOf<File?>(null); private set
@@ -41,18 +44,33 @@ class ChatVm(app: Application) : AndroidViewModel(app) {
     var generating by mutableStateOf(false); private set
     val chat = mutableStateListOf<Msg>()
 
-    private fun scan() = dir.listFiles { f -> !f.name.endsWith(".part") }.orEmpty().sorted()
+    private fun scan() = dir.listFiles { f ->
+        f.isFile && f.extension.equals("gguf", ignoreCase = true)
+    }.orEmpty().sortedBy { it.name.lowercase() }
 
     private fun task(label: String, block: suspend () -> Unit) {
-        status = label
-        viewModelScope.launch {
-            job?.cancelAndJoin()
-            try { block() } catch (e: Exception) {
+        val previous = operationJob
+        val next = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                previous?.cancelAndJoin()
+                generationJob?.cancelAndJoin()
+                generating = false
+                status = label
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
                 chat += Msg(false, "Не получилось: ${e.message ?: "модель не поддерживается или повреждена"}")
+            } finally {
+                if (operationJob === coroutineContext[Job]) {
+                    models = scan()
+                    status = null
+                }
             }
-            models = scan()
-            status = null
         }
+        operationJob = next
+        status = label
+        next.start()
     }
 
     private suspend fun unload() = withContext(Dispatchers.IO) {
@@ -85,65 +103,118 @@ class ChatVm(app: Application) : AndroidViewModel(app) {
 
     private fun copy(uri: Uri): File {
         val resolver = getApplication<Application>().contentResolver
-        var name = "model.gguf"
+        var displayName = "model.gguf"
         var size = 0L
-        resolver.query(uri, null, null, null, null)?.use {
-            if (it.moveToFirst()) {
-                name = it.getString(it.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME))
-                size = it.getLong(it.getColumnIndexOrThrow(OpenableColumns.SIZE))
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (nameColumn >= 0) cursor.getString(nameColumn)?.takeIf { it.isNotBlank() }?.let {
+                    displayName = it
+                }
+                val sizeColumn = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) size = cursor.getLong(sizeColumn)
             }
         }
-        val part = File(dir, "$name.part")
+
+        // Provider display names are untrusted; prevent path traversal and unsafe file names.
+        displayName = displayName.replace('\\', '/').substringAfterLast('/').trim()
+        displayName = displayName
+            .filterNot { it.isISOControl() }
+            .replace(Regex("[<>:\\\"|?*]"), "_")
+            .take(115)
+            .ifBlank { "model" }
+        if (!displayName.endsWith(".gguf", ignoreCase = true)) displayName += ".gguf"
+
+        val part = File(dir, ".${UUID.randomUUID()}.part")
         try {
-            resolver.openInputStream(uri)!!.use { input ->
-                val head = input.readNBytes(4)
-                require(String(head) == "GGUF") { "это не GGUF-файл" }
-                part.outputStream().use { out ->
-                    out.write(head)
-                    val buf = ByteArray(1 shl 20)
-                    var done = 4L
+            val input = resolver.openInputStream(uri)
+                ?: throw IOException("не удалось открыть выбранный файл")
+            input.use { source ->
+                val header = source.readNBytes(4)
+                require(String(header, Charsets.US_ASCII) == "GGUF") { "это не GGUF-файл" }
+                part.outputStream().buffered().use { output ->
+                    output.write(header)
+                    val buffer = ByteArray(1 shl 20)
+                    var copied = 4L
                     while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        done += n
-                        if (size > 0) status = "Копирую модель: ${done * 100 / size}%"
+                        val count = source.read(buffer)
+                        if (count < 0) break
+                        output.write(buffer, 0, count)
+                        copied += count
+                        if (size > 0L) {
+                            val percent = (copied * 100 / size).coerceIn(0L, 99L)
+                            status = "Копирую модель: ${percent}%"
+                        }
                     }
                 }
             }
-            return File(dir, name).also { check(part.renameTo(it)) { "не удалось сохранить файл" } }
+
+            val baseName = displayName.dropLast(5)
+            var destination = File(dir, "$baseName.gguf")
+            var suffix = 2
+            while (destination.exists()) {
+                destination = File(dir, "$baseName ($suffix).gguf")
+                suffix++
+            }
+            if (!part.renameTo(destination)) throw IOException("не удалось сохранить файл модели")
+            return destination
         } finally {
             part.delete()
         }
     }
 
     fun send(text: String) {
-        chat += Msg(true, text)
+        val prompt = text.trim()
+        if (prompt.isEmpty() || current == null || generating || status != null) return
+
+        chat += Msg(true, prompt)
         chat += Msg(false, "")
+        val assistantIndex = chat.lastIndex
         generating = true
-        job = viewModelScope.launch {
-            var count = 0
+        generationJob = viewModelScope.launch {
+            var chunks = 0
             var start = 0L
             try {
-                engine.sendUserPrompt(text).collect {
-                    if (count++ == 0) start = System.nanoTime()
-                    chat[chat.lastIndex] = chat.last().copy(text = chat.last().text + it)
+                engine.sendUserPrompt(prompt).collect { chunk ->
+                    if (chunks++ == 0) start = System.nanoTime()
+                    if (assistantIndex in chat.indices) {
+                        chat[assistantIndex] = chat[assistantIndex].copy(
+                            text = chat[assistantIndex].text + chunk
+                        )
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                chat += Msg(false, "Ошибка генерации: ${e.message}")
+                if (assistantIndex in chat.indices) {
+                    chat[assistantIndex] = chat[assistantIndex].copy(
+                        text = chat[assistantIndex].text.ifBlank { "Ошибка генерации: ${e.message}" }
+                    )
+                }
             } finally {
                 generating = false
-                if (count > 1) {
-                    val speed = (count - 1) * 1e9 / (System.nanoTime() - start)
-                    chat[chat.lastIndex] = chat.last().copy(info = "%.1f ток/с".format(speed))
+                if (chunks > 1 && assistantIndex in chat.indices) {
+                    val elapsed = (System.nanoTime() - start).coerceAtLeast(1L)
+                    val speed = (chunks - 1) * 1e9 / elapsed
+                    chat[assistantIndex] = chat[assistantIndex].copy(info = "%.1f ток/с".format(speed))
                 }
             }
         }
     }
 
-    fun stop() { job?.cancel() }
+    fun stop() {
+        generationJob?.cancel()
+    }
+
+    fun newChat() {
+        chat.clear()
+    }
+
+    override fun onCleared() {
+        generationJob?.cancel()
+        operationJob?.cancel()
+        super.onCleared()
+    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -169,7 +240,7 @@ fun ChatScreen(vm: ChatVm) {
         it?.let(vm::import)
     }
     val add = { picker.launch(arrayOf("*/*")) }
-    val idle = vm.status == null
+    val idle = vm.status == null && !vm.generating
 
     Scaffold(
         modifier = Modifier.imePadding(),
@@ -183,8 +254,8 @@ fun ChatScreen(vm: ChatVm) {
                             DropdownMenuItem({ Text(label) }, { menu = false; action() })
                         vm.models.forEach { f -> item(f.name) { vm.load(f) } }
                         item("Добавить .gguf…", add)
-                        vm.current?.let { f ->
-                            item("Новый чат") { vm.load(f) }
+                        vm.current?.let {
+                            item("Новый чат") { vm.newChat() }
                             item("Удалить эту модель") { vm.delete() }
                         }
                     }
