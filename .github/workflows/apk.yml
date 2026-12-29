@@ -22,6 +22,8 @@ jobs:
           rm -rf app
           cp -r "$GITHUB_WORKSPACE/app" app
           sed -i 's/, "x86_64"//' lib/build.gradle.kts
+          # Lower the llama.android library manifest floor to match the app API 30 target.
+          sed -i 's/minSdk = 33/minSdk = 30/g; s/minSdkVersion 33/minSdkVersion 30/g' lib/build.gradle.kts
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.13113456" "cmake;3.31.6" > /dev/null
           bash gradlew :app:assembleDebug
       - uses: actions/upload-artifact@v4
