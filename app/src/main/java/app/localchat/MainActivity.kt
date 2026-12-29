@@ -130,8 +130,17 @@ class ChatVm(app: Application) : AndroidViewModel(app) {
             val input = resolver.openInputStream(uri)
                 ?: throw IOException("не удалось открыть выбранный файл")
             input.use { source ->
-                val header = source.readNBytes(4)
-                require(String(header, Charsets.US_ASCII) == "GGUF") { "это не GGUF-файл" }
+                // Avoid InputStream.readNBytes(), which is unavailable on Android 11.
+                val header = ByteArray(4)
+                var headerSize = 0
+                while (headerSize < header.size) {
+                    val count = source.read(header, headerSize, header.size - headerSize)
+                    if (count < 0) break
+                    headerSize += count
+                }
+                require(headerSize == 4 && String(header, Charsets.US_ASCII) == "GGUF") {
+                    "это не GGUF-файл"
+                }
                 part.outputStream().buffered().use { output ->
                     output.write(header)
                     val buffer = ByteArray(1 shl 20)
