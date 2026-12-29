@@ -1,0 +1,31 @@
+name: APK
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Build debug APK
+        env:
+          LLAMA_COMMIT: 2342220a621866a309498e003a894d5083ec8909
+        run: |
+          git init -q llama
+          cd llama
+          git fetch -q --depth 1 https://github.com/ggml-org/llama.cpp "$LLAMA_COMMIT"
+          git checkout -q FETCH_HEAD
+          cd examples/llama.android
+          rm -rf app
+          cp -r "$GITHUB_WORKSPACE/app" app
+          sed -i 's/, "x86_64"//' lib/build.gradle.kts
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.13113456" "cmake;3.31.6" > /dev/null
+          bash gradlew :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: localchat-apk
+          path: llama/examples/llama.android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
